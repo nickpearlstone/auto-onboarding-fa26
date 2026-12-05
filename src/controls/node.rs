@@ -2,6 +2,7 @@
 //! Ignore me! This is already wired up to Zenoh for you... but there's going to be a chance to actually wire up Zenoh yourself later on!
 use crate::runtime::node::Context;
 use crate::shared::protocol::pb::PathUpdate;
+use crate::shared::protocol::pb::StateUpdate;
 use crate::{
     controls::Controller,
     shared::protocol::{self, pb},
@@ -9,9 +10,8 @@ use crate::{
     Result,
 };
 use prost::Message;
-use zenoh::{handlers::RingChannel, Wait};
 use std::time::{Duration, Instant};
-
+use zenoh::{handlers::RingChannel, Wait};
 
 /// Still waiting for the state and path subscriptions, and the command publisher.
 /// Copy the shape of `perception::node::run`.
@@ -20,14 +20,14 @@ pub fn run(mut ctx: Context) -> Result<()> {
         .transport
         .session
         .declare_subscriber(ctx.transport.key("state"))
-        .with(RingChannel::new(32))
+        .with(RingChannel::new(1))
         .wait()?;
 
     let paths = ctx
         .transport
         .session
         .declare_subscriber(ctx.transport.key("path"))
-        .with(RingChannel::new(32))
+        .with(RingChannel::new(1))
         .wait()?;
     let commands = ctx
         .transport
@@ -37,44 +37,66 @@ pub fn run(mut ctx: Context) -> Result<()> {
         .congestion_control(zenoh::qos::CongestionControl::Drop)
         .wait()?;
 
-    ctx.status(
-        true,
-        "subscribed; waiting for path and state updates",
-        0,
-    )?;
+    ctx.status(true, "subscribed; waiting for path and state updates", 0)?;
 
-    let mut controller = Controller::new(protocol::convert(ctx
-            .info
+    let mut controller = Controller::new(protocol::convert(
+        ctx.info
             .vehicle
             .as_ref()
-            .ok_or_else(|| crate::error("Missing vehicle"))?)?);
+            .ok_or_else(|| crate::error("Missing vehicle"))?,
+    )?);
 
     let mut latest_path: Option<PathUpdate> = None;
-    let mut last_timestamp = 0;
+    let mut latest_state: Option<StateUpdate> = None;
+    let mut last_timestamp: Option<u64> = None;
     let mut sequence = 1;
+
+    let mut last_sent = Instant::now();
+    // before the loop
     while ctx.poll()? {
-        while let Some(path_update) = transport::receive::<pb::PathUpdate>(&paths, Duration::ZERO)?{
+        while let Some(path_update) = transport::receive::<PathUpdate>(&paths, Duration::ZERO)? {
             latest_path = Some(path_update);
         }
 
-        while let Some(update) = transport::receive::<pb::StateUpdate>(&states, Duration::ZERO)? {
-            let (h, _) = protocol::state(&update, &ctx.transport.run)?;
-            let cu = controlled_update(&ctx, &update, latest_path.as_ref(), &mut controller, sequence, ((h.time_ns - last_timestamp) as f64)/1_000_000_000.0 as f64)?;
-            last_timestamp = h.time_ns;
-            commands.put(cu.encode_to_vec()).wait()?;
-            let ready = cu.source.is_some();
-            ctx.status(
-                ready,
-                if ready {
-                    "controls ready"
-                } else {
-                    "controls unavailable"
-                },
-                h.time_ns,
-            )?;
-            sequence += 1
+        while let Some(state_update) = transport::receive::<StateUpdate>(&states, Duration::ZERO)? {
+            latest_state = Some(state_update);
         }
-        std::thread::sleep(Duration::from_millis(5));    
+        if last_sent.elapsed() >= Duration::from_millis(20) {
+            if let Some(state_update) = latest_state.take() {
+                let Ok((h, _)) = protocol::state(&state_update, &ctx.transport.run) else {
+                    continue;
+                };
+                let dt_s = match last_timestamp {
+                    Some(prev) => (h.time_ns as f64 - prev as f64) / 1_000_000_000.0,
+                    None => 0.0,
+                };
+                last_timestamp = Some(h.time_ns);
+                let Ok(cu) = controlled_update(
+                    &ctx,
+                    &state_update,
+                    latest_path.as_ref(),
+                    &mut controller,
+                    sequence,
+                    dt_s,
+                ) else {
+                    continue;
+                };
+                commands.put(cu.encode_to_vec()).wait()?;
+                let ready = cu.source.is_some();
+                ctx.status(
+                    ready,
+                    if ready {
+                        "controls ready"
+                    } else {
+                        "controls unavailable"
+                    },
+                    h.time_ns,
+                )?;
+                sequence += 1;
+                last_sent = Instant::now();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
     Ok(())
 }

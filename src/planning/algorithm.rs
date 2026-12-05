@@ -1,58 +1,84 @@
 use crate::shared::{
     grid::Grid,
-    types::{Path, Point2, VehicleState},
+    types::{Path, Point2, Pose2, VehicleState},
 };
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+type Key = (usize, usize, usize); // (col, row, θ_bin)
+const HEADING_BINS: usize = 72;
+
 /*takes in two grid cells, determines if they are diagonal or straight paths to each other and then  returns the corresponding cost
-of traveling from one to another, diagonal is 14 and straight is 10, as a shortcut, only works when cells are neighboring.
+of traveling from one to another, diagonal is 14 and mstraight is 10, as a shortcut, only works when cells are neighboring.
 ie. if u input cells far apart, will just return 14 instead of actual directional cost*/
-pub fn local_directional_cost(current: (usize, usize), neighbor: (usize, usize)) -> usize {
+fn local_directional_cost(current: (usize, usize), neighbor: (usize, usize)) -> usize {
     if current.0 != neighbor.0 && current.1 != neighbor.1 {
         return 14;
     }
     10
 }
 
-/*for distance to the goal, the path cost is calculated as the cheapest obstacle-ignorant path, meaning the path
-that travels from the current cell to the goal cell using only allowed moves(diagonal or straight) not worrying about obstacles. For example, the exact diagonal from 0,0 to 2,5 
-would not be allowed, it would be two diagonals and then the three remaining moves are straights, so take min of dx and dy and that is #diagonals, and
-then take the max of dx dy and subtract #diagonals to get straights and multipy each by their costs*/
-fn get_h(goal: (usize, usize), cell: (usize, usize)) -> usize {
-    let dx = (goal.0 as isize - cell.0 as isize).abs();
-    let dy = (goal.1 as isize - cell.1 as isize).abs();
-    let num_diagonals = dx.min(dy);
-    let num_straights = dx.max(dy) - num_diagonals;
-    (num_diagonals * 14 + num_straights * 10) as usize
+fn key(map: &Grid, pose: Pose2) -> Option<Key> {
+    let (col, row) = map.cell(pose.position)?;
+    let slice_width_deg = (360 / HEADING_BINS) as f64;
+    let mut deg = pose.yaw_rad.to_degrees();
+    if deg < 0.0 {
+        deg += 360.0;
+    }
+    Some((
+        col,
+        row,
+        (deg / slice_width_deg).floor() as usize % HEADING_BINS,
+    ))
 }
 
-/*returns the neighbors of a given cell in a grid as a vector of cells,
-but also checks if the cell is valid and not obstructed*/
-fn get_neighbors(cell: (i64, i64), from: Point2, map: &Grid, clearance: f64) -> Vec<(usize, usize)> {
-    let mut neighbors: Vec<(usize, usize)> = Vec::new();
-    let candidates = [
-        (cell.0 + 1, cell.1),
-        (cell.0, cell.1 + 1),
-        (cell.0 - 1, cell.1),
-        (cell.0, cell.1 - 1),
-        (cell.0 - 1, cell.1 - 1),
-        (cell.0 + 1, cell.1 + 1),
-        (cell.0 + 1, cell.1 - 1),
-        (cell.0 - 1, cell.1 + 1),
-    ];
-
-    for &(col, row) in &candidates {
-        //leave threshold as None for now to get default 128, later add as parameter
-        if row < 0 || col < 0 {
-            continue;
+fn drive(map: &Grid, start: Pose2, steer: f64, wheelbase: f64, clearance: f64) -> Option<Pose2> {
+    let ds = 0.05;
+    let mut pose = start;
+    let mut theta = pose.yaw_rad;
+    let mut x = pose.position.x;
+    let mut y = pose.position.y;
+    for _ in 0..=2 {
+        x += ds * theta.cos();
+        y += ds * theta.sin();
+        theta += ds / wheelbase * steer.tan();
+        pose.position.x = x;
+        pose.position.y = y;
+        pose.yaw_rad = theta;
+        if !map.clear(pose.position, clearance) {
+            return None;
         }
-        let Some(point) = map.center(col as usize, row as usize) else {
-            continue;
-        };
-        if map.clear(point, clearance) && map.segment_clear(from, point, clearance) {
-            neighbors.push((col as usize, row as usize));
+    }
+
+    Some(pose)
+}
+
+fn get_h(pose: Pose2, goal: Point2) -> usize {
+    let dx = (pose.position.x - goal.x).abs();
+    let dy = (pose.position.y - goal.y).abs();
+    //to be able to sort in the min heap, need to not use f64, thus storing as millis gives us ints
+    ((dx.powi(2) + dy.powi(2)).sqrt() * 1000.0).floor() as usize
+}
+
+fn get_neighbors(
+    map: &Grid,
+    pose: Pose2,
+    max_steer: f64,
+    wheelbase: f64,
+    clearance: f64,
+) -> Vec<Pose2> {
+    let steering_angles = [
+        max_steer,
+        max_steer / 2.0,
+        0.0,
+        -max_steer / 2.0,
+        -max_steer,
+    ];
+    let mut neighbors: Vec<Pose2> = Vec::new();
+    for angle in steering_angles {
+        if let Some(canidate) = drive(map, pose, angle, wheelbase, clearance) {
+            neighbors.push(canidate);
         }
     }
     neighbors
@@ -64,12 +90,23 @@ so g and h shouldn't cause any issues.*/
 #[derive(Ord, PartialOrd, Eq, PartialEq)]
 struct Node {
     f: usize,
-    cell: (usize, usize),
+    key: Key,
     g: usize,
 }
 
-#[derive(Default)]
-pub struct Planner {}
+pub struct Planner {
+    pub wheelbase_m: f64,
+    pub max_steering_rad: f64,
+}
+
+impl Default for Planner {
+    fn default() -> Self {
+        Self {
+            wheelbase_m: 0.18688,
+            max_steering_rad: 0.349066,
+        }
+    }
+}
 
 impl Planner {
     /// A route from the car to `goal`, or `None` if there is no way through.
@@ -80,8 +117,9 @@ impl Planner {
     /// `validate_path` returns an error, not "no path", when clearance fails.
     /// This starter always returns `None`. See Planning in `docs/project.md`.
     pub fn new() -> Self {
-        Self{}
+        Self::default()
     }
+
     pub fn plan(
         &mut self,
         map: &Grid,
@@ -93,73 +131,78 @@ impl Planner {
         //setup
         let mut opened: BinaryHeap<Reverse<Node>> = BinaryHeap::new();
 
-        let mut closed: HashSet<(usize, usize)> = HashSet::new();
+        let mut closed: HashSet<Key> = HashSet::new();
 
-        let mut cheapest_found: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut cheapest_found: HashMap<Key, usize> = HashMap::new();
 
-        let mut came_from: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+        let mut came_from: HashMap<Key, Key> = HashMap::new();
 
-        let start_cell = map.cell(state.pose.position)?;
-        let goal_cell = map.cell(goal)?;
+        let mut poses: HashMap<Key, Pose2> = HashMap::new();
+
+        let start_key = key(map, state.pose)?;
+        poses.insert(start_key, state.pose);
 
         //add start cell, but need correct priority
         //f = h+g, we have h, need distance from the start, which should be 0
         opened.push(Reverse(Node {
-            f: 0,
-            cell: (start_cell.0, start_cell.1),
+            f: get_h(state.pose, goal),
+            key: start_key,
             g: 0,
         }));
 
-        cheapest_found.insert(start_cell, 0);
+        cheapest_found.insert(start_key, 0);
 
         while !opened.is_empty() {
             let current = opened.pop()?;
-            if closed.contains(&current.0.cell) {
+            if closed.contains(&current.0.key) {
                 continue;
             }
-            if map
-                .center(current.0.cell.0, current.0.cell.1)?
-                .distance(goal)
-                <= goal_tolerance_m
-            {
+
+            let current_pose = *poses.get(&current.0.key)?;
+
+            if current_pose.position.distance(goal) <= goal_tolerance_m {
                 let mut path: Path = Path::new();
-                let mut path_current = current.0.cell;
+                let mut path_current = current.0.key;
                 //these asterisks need to be taken a look at
                 //keep going through the previoius nodes, until u have a path to the start node
-                while path_current != start_cell {
-                    path.push(map.center(path_current.0, path_current.1)?);
+                while path_current != start_key {
+                    path.push(poses.get(&path_current)?.position);
                     path_current = *came_from.get(&path_current)?
                 }
                 //add the starting cell after the loop
-                path.push(state.pose.position);  
+                path.push(state.pose.position);
                 path.reverse();
                 return Some(path);
             }
-            closed.insert(current.0.cell);
-            let from = if current.0.cell == start_cell {
-                state.pose.position
-            } else {
-                map.center(current.0.cell.0, current.0.cell.1)?
-            };
+            closed.insert(current.0.key);
+
             let neighbors = get_neighbors(
-                (current.0.cell.0 as i64, current.0.cell.1 as i64),
-                from,
                 map,
+                current_pose,
+                self.max_steering_rad,
+                self.wheelbase_m,
                 clearance_m,
             );
             let current_g = current.0.g;
-            for &neighbor in &neighbors {
-                let new_g = current_g + local_directional_cost(current.0.cell, neighbor);
-                let stored_cost = cheapest_found.get(&neighbor).copied().unwrap_or(usize::MAX);
-                if new_g < stored_cost {
-                    cheapest_found.insert(neighbor, new_g);
-                    if !closed.contains(&neighbor) {
-                        came_from.insert(neighbor, current.0.cell);
-                        opened.push(Reverse(Node {
-                            f: get_h(goal_cell, neighbor) + new_g,
-                            cell: neighbor,
-                            g: new_g,
-                        }));
+            for &neighbor_pose in &neighbors {
+                if let Some(neighbor_key) = key(map, neighbor_pose) {
+                    if neighbor_key != current.0.key {
+                        let new_g = current_g + 150;
+                        if new_g
+                            < cheapest_found
+                                .get(&neighbor_key)
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                        {
+                            cheapest_found.insert(neighbor_key, new_g);
+                            came_from.insert(neighbor_key, current.0.key);
+                            poses.insert(neighbor_key, neighbor_pose);
+                            opened.push(Reverse(Node {
+                                f: new_g + get_h(neighbor_pose, goal),
+                                key: neighbor_key,
+                                g: new_g,
+                            }));
+                        }
                     }
                 }
             }

@@ -6,9 +6,9 @@ use crate::{
     shared::transport,
     Result,
 };
-use zenoh::{handlers::RingChannel, Wait};
-use std::time::{Duration, Instant};
 use prost::Message;
+use std::time::Duration;
+use zenoh::{handlers::RingChannel, Wait};
 
 /// Still waiting for the map subscription and the path publisher.
 /// Copy the shape of `perception::node::run`.
@@ -32,19 +32,23 @@ pub fn run(mut ctx: Context) -> Result<()> {
         .congestion_control(zenoh::qos::CongestionControl::Drop)
         .wait()?;
 
-    ctx.status(
-        true,
-        "subscribed; waiting for map updates",
-        0,
-    )?;
+    ctx.status(true, "subscribed; waiting for map updates", 0)?;
 
+    let spec: crate::shared::types::VehicleSpec = protocol::convert(
+        ctx.info
+            .vehicle
+            .as_ref()
+            .ok_or_else(|| crate::error("Missing vehicle"))?,
+    )?;
     let mut planner = Planner::new();
+    planner.wheelbase_m = spec.wheelbase_m;
+    planner.max_steering_rad = spec.max_steering_rad;
     while ctx.poll()? {
         while let Some(update) = transport::receive::<pb::MapUpdate>(&maps, Duration::ZERO)? {
             let pu = planned_update(&ctx, &update, &mut planner)?;
             paths.put(pu.encode_to_vec()).wait()?;
             let ready = pu.availability == pb::Availability::Ready as i32;
-            if let Some(header) = &pu.source{
+            if let Some(header) = &pu.source {
                 ctx.status(
                     ready,
                     if ready {

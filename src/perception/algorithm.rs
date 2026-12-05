@@ -7,8 +7,8 @@ pub struct Perception {
 }
 
 impl Perception {
-    /// Keep this grid, and update it as scans come in.
-    pub fn new(map: Grid) -> Self {
+    pub fn new(mut map: Grid) -> Self {
+        map.weights.fill(127); //areas not hit by the ray will be left as this, will be useful in planning maybe...
         Self { map }
     }
 
@@ -17,6 +17,14 @@ impl Perception {
     /// The writeup is `docs/project.md`, under Perception.
     pub fn update(&mut self, observation: &Observation) -> Option<&Grid> {
         let mut queue: VecDeque<(i64, i64, usize)> = VecDeque::new();
+        let Some(sensor_cell) = self.map.cell(
+            observation
+                .state
+                .pose
+                .transform(observation.scan.sensor_in_vehicle.position),
+        ) else {
+            return Some(&self.map);
+        };
         for &pt in observation.scan.points.iter() {
             if let Some((col, row)) = self.map.cell(
                 observation
@@ -25,6 +33,16 @@ impl Perception {
                     .transform(observation.scan.sensor_in_vehicle.transform(pt)),
             ) {
                 queue.push_back((col as i64, row as i64, 0));
+                let (x0, y0) = (sensor_cell.0 as f64, sensor_cell.1 as f64);
+                let (x1, y1) = (col as f64, row as f64);
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let steps = dx.abs().max(dy.abs()) as usize;
+                for i in 0..steps {
+                    let t = i as f64 / steps as f64; // goes 0 → almost 1
+                    let x = (x0 + dx * t).round() as usize;
+                    let y = (y0 + dy * t).round() as usize;
+                    self.map.set_weight(x, y, 0);
+                }
             }
         }
         self.propagate(queue, 0);
