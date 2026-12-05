@@ -9,16 +9,6 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 type Key = (usize, usize, usize); // (col, row, θ_bin)
 const HEADING_BINS: usize = 72;
 
-/*takes in two grid cells, determines if they are diagonal or straight paths to each other and then  returns the corresponding cost
-of traveling from one to another, diagonal is 14 and mstraight is 10, as a shortcut, only works when cells are neighboring.
-ie. if u input cells far apart, will just return 14 instead of actual directional cost*/
-fn local_directional_cost(current: (usize, usize), neighbor: (usize, usize)) -> usize {
-    if current.0 != neighbor.0 && current.1 != neighbor.1 {
-        return 14;
-    }
-    10
-}
-
 fn key(map: &Grid, pose: Pose2) -> Option<Key> {
     let (col, row) = map.cell(pose.position)?;
     let slice_width_deg = (360 / HEADING_BINS) as f64;
@@ -36,21 +26,20 @@ fn key(map: &Grid, pose: Pose2) -> Option<Key> {
 fn drive(map: &Grid, start: Pose2, steer: f64, wheelbase: f64, clearance: f64) -> Option<Pose2> {
     let ds = 0.05;
     let mut pose = start;
-    let mut theta = pose.yaw_rad;
-    let mut x = pose.position.x;
-    let mut y = pose.position.y;
-    for _ in 0..=2 {
-        x += ds * theta.cos();
-        y += ds * theta.sin();
-        theta += ds / wheelbase * steer.tan();
-        pose.position.x = x;
-        pose.position.y = y;
-        pose.yaw_rad = theta;
-        if !map.clear(pose.position, clearance) {
+    for _ in 0..3 {
+        let prev = pose.position;
+        pose.position.x += ds * pose.yaw_rad.cos();
+        pose.position.y += ds * pose.yaw_rad.sin();
+        pose.yaw_rad += ds / wheelbase * steer.tan();
+        //test the partial segment
+        if !map.segment_clear(prev, pose.position, clearance) {
             return None;
         }
     }
-
+    // test the chord
+    if !map.segment_clear(start.position, pose.position, clearance) {
+        return None;
+    }
     Some(pose)
 }
 
@@ -58,7 +47,7 @@ fn get_h(pose: Pose2, goal: Point2) -> usize {
     let dx = (pose.position.x - goal.x).abs();
     let dy = (pose.position.y - goal.y).abs();
     //to be able to sort in the min heap, need to not use f64, thus storing as millis gives us ints
-    ((dx.powi(2) + dy.powi(2)).sqrt() * 1000.0).floor() as usize
+    (((dx.powi(2) + dy.powi(2)).sqrt() * 1000.0).floor() * 1.5) as usize
 }
 
 fn get_neighbors(
@@ -187,7 +176,11 @@ impl Planner {
             for &neighbor_pose in &neighbors {
                 if let Some(neighbor_key) = key(map, neighbor_pose) {
                     if neighbor_key != current.0.key {
-                        let new_g = current_g + 150;
+                        let mut new_g = current_g + 150;
+                        //costs extra if this pose is within 15 cm beyond the required clearance
+                        if !map.clear(neighbor_pose.position, clearance_m + 0.15) {
+                            new_g += 500;
+                        }
                         if new_g
                             < cheapest_found
                                 .get(&neighbor_key)
