@@ -41,7 +41,9 @@ impl Perception {
                     let t = i as f64 / steps as f64; // goes 0 → almost 1
                     let x = (x0 + dx * t).round() as usize;
                     let y = (y0 + dy * t).round() as usize;
-                    self.map.set_weight(x, y, 0);
+                    if !self.map.is_occupied(x, y, None) {
+                        self.map.set_weight(x, y, 0);
+                    }
                 }
             }
         }

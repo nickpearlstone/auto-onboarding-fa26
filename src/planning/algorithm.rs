@@ -179,7 +179,7 @@ impl Planner {
                         let mut new_g = current_g + 150;
                         //costs extra if this pose is within 15 cm beyond the required clearance
                         if !map.clear(neighbor_pose.position, clearance_m + 0.15) {
-                            new_g += 500;
+                            new_g += 1000;
                         }
                         if new_g
                             < cheapest_found
