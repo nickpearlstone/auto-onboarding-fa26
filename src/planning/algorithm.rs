@@ -119,7 +119,6 @@ impl Planner {
         clearance_m: f64,
         goal_tolerance_m: f64,
     ) -> Option<Path> {
-
         if let Some(cached) = &self.cached_path {
             if !cached.is_empty() {
                 let start = state.pose.position;
@@ -150,7 +149,6 @@ impl Planner {
                 }
             }
         }
-
 
         //setup
         let mut opened: BinaryHeap<Reverse<Node>> = BinaryHeap::new();
