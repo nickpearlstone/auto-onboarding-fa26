@@ -86,6 +86,7 @@ struct Node {
 pub struct Planner {
     pub wheelbase_m: f64,
     pub max_steering_rad: f64,
+    pub cached_path: Option<Path>,
 }
 
 impl Default for Planner {
@@ -93,6 +94,7 @@ impl Default for Planner {
         Self {
             wheelbase_m: 0.18688,
             max_steering_rad: 0.349066,
+            cached_path: None,
         }
     }
 }
@@ -117,6 +119,39 @@ impl Planner {
         clearance_m: f64,
         goal_tolerance_m: f64,
     ) -> Option<Path> {
+
+        if let Some(cached) = &self.cached_path {
+            if !cached.is_empty() {
+                let start = state.pose.position;
+                let mut closest_idx = 0;
+                let mut closest_dist = f64::INFINITY;
+                for (i, pt) in cached.iter().enumerate() {
+                    let d = pt.distance(start);
+                    if d < closest_dist {
+                        closest_dist = d;
+                        closest_idx = i;
+                    }
+                }
+
+                let remaining = &cached[closest_idx..];
+                if crate::planning::validation::validate_path(
+                    map,
+                    remaining,
+                    start,
+                    goal,
+                    clearance_m,
+                    goal_tolerance_m,
+                )
+                .is_ok()
+                {
+                    let trimmed = remaining.to_vec();
+                    self.cached_path = Some(trimmed.clone());
+                    return Some(trimmed);
+                }
+            }
+        }
+
+
         //setup
         let mut opened: BinaryHeap<Reverse<Node>> = BinaryHeap::new();
 
@@ -161,6 +196,7 @@ impl Planner {
                 //add the starting cell after the loop
                 path.push(state.pose.position);
                 path.reverse();
+                self.cached_path = Some(path.clone());
                 return Some(path);
             }
             closed.insert(current.0.key);
@@ -200,6 +236,7 @@ impl Planner {
                 }
             }
         }
+        self.cached_path = None;
         None
     }
 }
